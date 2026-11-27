@@ -125,7 +125,7 @@ def test_cli_still_allows_an_explicit_test_cap() -> None:
     assert args.max_results == 25
 
 
-def test_each_ray_region_worker_uses_five_validation_gates(tmp_path: Path, monkeypatch) -> None:
+def test_each_ray_region_worker_uses_ten_validation_gates(tmp_path: Path, monkeypatch) -> None:
     output = tmp_path / "region.csv"
     region = {"id": 21, "name": "Canada", "location": "Canada"}
     state = core.RegionState(region_id=21, index=10, is_end=False, total_processed=10)
@@ -149,5 +149,4 @@ def test_each_ray_region_worker_uses_five_validation_gates(tmp_path: Path, monke
         resume=True,
         validation_gates=core.DEFAULT_VALIDATION_GATES,
         executor_factory=RayValidationExecutor,
-        replace_output=False,
     )

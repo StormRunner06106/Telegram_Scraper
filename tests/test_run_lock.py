@@ -55,7 +55,7 @@ def _prepare_region(output, monkeypatch):
              for name in ("checked", "pending")]
     policy = validation_policy(core.build_location_query("Dallas, TX"),
                                core.MIN_GITHUB_YEARS, core.MAX_GITHUB_YEARS, core.MIN_GITHUB_BADGES)
-    journal = ValidationJournal(output, policy)
+    journal = ValidationJournal(output, policy, replacement=True)
     journal.save_candidates(users, False)
     journal.record([core.ValidationOutcome(
         0, 1, "checked", users[0]["github_url"], None, "No match", reason="no_telegram",
@@ -82,7 +82,7 @@ def test_ray_worker_waits_past_old_timeout_then_resumes_journal(locked_region, m
     output, owner, release = locked_region
     calls = _prepare_region(output, monkeypatch)
     status_path = output.parent / ".scraper-state" / f"{output.stem}.status.json"
-    journal_path = status_path.with_name(f"{output.stem}.sqlite3")
+    journal_path = status_path.with_name(f"{output.stem}.replacement.sqlite3")
     before = status_path.read_bytes(), journal_path.read_bytes()
     waiting = Event()
     original_info = core.LOGGER.info
@@ -153,7 +153,7 @@ def test_wait_is_interruptible_without_modifying_owner_state(locked_region, monk
     monkeypatch.setattr(csv_storage, "time", SimpleNamespace(monotonic=lambda: 0, sleep=interrupt))
     with pytest.raises(KeyboardInterrupt):
         core.scrape_region(12, output, resume=False)
-    assert not status_path.with_name(f"{output.stem}.sqlite3").exists()
+    assert not list(status_path.parent.glob("*.sqlite3"))
     assert not list(output.parent.glob("*.csv"))
     if status_content is None:
         assert not status_path.exists()

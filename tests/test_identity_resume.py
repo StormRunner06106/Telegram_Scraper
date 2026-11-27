@@ -47,7 +47,7 @@ def test_reordered_results_and_new_profiles_do_not_skip_or_repeat_decisions(monk
         return replace(result, contact=None, reason="achievements") if user["username"] == "b" else result
 
     monkeypatch.setattr(core, "validate_user_in_gate", reject_b)
-    monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: (users("a", "b"), False))
+    monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: (users("a", "b"), True))
     core.scrape_region(12, output, delay_seconds=0)
     calls.clear()
     monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: (users("new", "b", "a"), False))
@@ -115,7 +115,7 @@ def test_no_resume_rechecks_rejected_profiles(monkeypatch, tmp_path):
     assert calls == ["a"]
 
 
-def test_partial_output_deletion_recovers_only_missing_contacts(monkeypatch, tmp_path):
+def test_completed_rerun_rebuilds_missing_contacts_and_preserves_read_flags(monkeypatch, tmp_path):
     output, calls, _ = setup_run(monkeypatch, tmp_path)
     monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: (users("a", "b"), False))
     core.scrape_region(12, output, delay_seconds=0)
@@ -124,8 +124,8 @@ def test_partial_output_deletion_recovers_only_missing_contacts(monkeypatch, tmp
     retained = [dict(row, is_read="true") for row in rows if row["telegramId"] == "@a"]
     core.write_csv(shard, fields, retained, has_bom)
     calls.clear()
-    assert core.scrape_region(12, output, delay_seconds=0) == 1
-    assert calls == ["b"]
+    assert core.scrape_region(12, output, delay_seconds=0) == 2
+    assert set(calls) == {"a", "b"}
     assert next(contact for contact in core.load_contacts(shard) if contact.telegramId == "@a").is_read
 
 
@@ -133,7 +133,7 @@ def test_resume_identity_survives_github_username_change(monkeypatch, tmp_path):
     output, calls, validate = setup_run(monkeypatch, tmp_path)
     old_user = {**users("old")[0], "id": "123"}
     new_user = {**users("new")[0], "id": "123"}
-    monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: ([old_user], False))
+    monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: ([old_user], True))
 
     def reject(index, gate, user, *args):
         return replace(validate(index, gate, user, *args), contact=None, reason="achievements")
@@ -181,5 +181,5 @@ def test_expanded_query_migrates_legacy_journal_without_rechecking_personal_acco
                                           None, "rejected", reason="achievements")], previous_users)
     journal.close()
     monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: (users("rejected", "new"), False))
-    assert core.scrape_region(12, output, delay_seconds=0) == 2
+    assert core.scrape_region(12, output, delay_seconds=0, replace_output=False) == 2
     assert set(calls) == {"new", "legacy_pending"}

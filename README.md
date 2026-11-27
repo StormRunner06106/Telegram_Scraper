@@ -26,26 +26,21 @@ GitHub API quotas than anonymous requests.
 python gscraper.py
 ```
 
-To recheck a location and **replace its existing CSV data**, run:
-
-```bash
-python gscraper.py --replace
-```
-
+Region runs **replace existing CSV data by default**, using ten Ray profile
+workers per location. No replacement argument is needed.
 Select one location and choose **19 (Minneapolis, MN)** for the Minneapolis rerun.
 This reuses `new_output/19_minneapolis_mn_1.csv` when that is the existing file.
 It revalidates previously accepted and rejected accounts, stages results in an
 internal SQLite journal, and replaces the CSV only after discovery and validation
 complete. An interrupted or incomplete scan leaves the current CSV available;
-rerun with `--replace` to continue the staged work. After a completed replacement,
-the next `--replace` starts a fresh check.
+rerun the same command to continue the staged work. After a completed replacement,
+the next run starts a fresh check.
 
 Replacement mode reuses all existing filenames, clears stale rows, and creates
 no additional CSVs for an existing location. If results grow, the last existing
 file can exceed 500 rows. If a file is locked, the writer waits for that file
-instead of creating another. Empty results produce a header-only CSV. Ordinary
-runs without `--replace` retain the resume and shard behavior described below.
-The direct CLI also supports `python github_scraper.py region 19 --replace`.
+instead of creating another. Empty results produce a header-only CSV.
+The direct region CLI has the same default: `python github_scraper.py region 19`.
 
 On Linux and macOS, an interactive run automatically opens or attaches to a
 `tmux` session named `gscraper`. Detach without stopping the workers by pressing
@@ -66,11 +61,12 @@ On startup the runner:
 3. Removes that selection before showing the next location list, and repeats.
 4. Starts a Ray coordinator per selected location. It queries GitHub's location
    search total, then enumerates the matching accounts into an internal queue.
-5. Starts five Ray profile worker processes per location after discovery. The
+5. Starts ten Ray profile worker processes per location after discovery. The
    coordinator gives each idle worker one distinct account to check through
    the account-type, profile-age, achievement, and Telegram filters.
 6. Writes location-named CSVs under `new_output/` and an independent resume-state
-   file per location. Partial results stay in their location files if interrupted.
+   file per location. Interrupted results stay in the internal staging journal
+   until the replacement scan is complete.
 7. Reports the saved contact count. Runs do not merge into `contacts.csv`.
 
 Profile workers never write CSV files directly. Their region coordinator assigns
@@ -78,12 +74,12 @@ each GitHub account ID once (with case-insensitive links as a legacy fallback),
 including when different search pages return renamed logins for the same ID.
 It serializes and atomically replaces the region CSV.
 An identity journal under `new_output/.scraper-state/` records each successful
-validation after its contact is durable. Resume uses GitHub account IDs (or
+validation after its contact is durable in the staging journal. Resume uses GitHub account IDs (or
 profile links for legacy candidates), so changed search ordering cannot skip
 profiles. Ray does not automatically replay failed worker tasks. Request failures
 and work interrupted before its decision was saved remain retryable on the next
-run; completed decisions are skipped. Deleted contact rows are checked
-again on the next run. Independent runs targeting the same output are serialized
+run; completed decisions from an unfinished scan are skipped. A new run after
+completion rechecks all candidates. Independent runs targeting the same output are serialized
 with a region run lock. If another process already owns that region, the new
 worker waits without a timeout, reports the owner's last saved coverage every
 30 seconds, and resumes from the journal when the lock is released. The active
@@ -92,7 +88,7 @@ releases its OS lock; the remaining `.lock` file does not mean it is busy, and
 must not be deleted to bypass an active worker. Waiting workers do not modify
 the active worker's CSVs, journal, or status.
 
-Each region is stored in numbered CSV shards containing at most 500 contacts:
+Each region reuses its existing CSV filenames, for example:
 
 ```text
 new_output/04_seattle_wa_1.csv
@@ -100,12 +96,11 @@ new_output/04_seattle_wa_2.csv
 new_output/04_seattle_wa_3.csv
 ```
 
-Only the current shard is rewritten. If it is open in Excel or otherwise
-locked on Windows, the worker seals it early and continues in the next numbered
-shard instead of failing. If the output directory itself is temporarily
-unwritable, the worker retries with backoff until it succeeds or you press
-`Ctrl+C`. Legacy unnumbered region files are split and moved into the
-recoverable `legacy` subdirectory next to their output files.
+Existing numbered files are filled in order, with remaining contacts placed in
+the last existing file. Unused files become header-only CSVs. A new location
+starts with `<region>_1.csv`; no additional files are created as its results grow.
+Existing unnumbered CSVs also keep their names. Locked files are retried with
+backoff until they become writable or you press `Ctrl+C`.
 
 Canada and the United Kingdom can be selected country-wide. Toronto, Vancouver,
 Montreal, Ottawa, Calgary, London, Manchester, Edinburgh, Bristol, and Cambridge
@@ -120,18 +115,16 @@ SCRAPE_DELAY_SECONDS=1.0
 ```
 
 The delay is applied independently by each gate after its Telegram check, so
-one region can have up to five validation requests in flight. With multiple
-selected regions, total validation concurrency is `region count × 5`.
+one region can have up to ten validation requests in flight. With multiple
+selected regions, total validation concurrency is `region count × 10`.
 
 Progress is resumable. Each unlimited run refreshes discovery, retains unfinished
 accounts from the saved queue, and skips identities already validated for that
-output and filter policy. Explicitly capped test runs reuse a pending queue.
-The upgrade from personal-only discovery preserves existing validation decisions.
-Old numeric checkpoints are
-rescanned once because they cannot identify which profiles were checked; saved
-contacts are retained and deduplicated. `--no-resume` clears validation history
-to recheck rejected profiles, for example after their account age, achievements,
-or Telegram availability changes. It preserves existing contacts.
+unfinished replacement scan and filter policy. Explicitly capped test runs reuse
+a pending queue. Earlier incremental validation history does not skip candidates
+in a fresh replacement scan. `--no-resume` discards unfinished staging progress
+and starts revalidation from the beginning. Existing CSVs remain available until
+the replacement is complete.
 
 The worker summary reports newly qualified contacts and rejection counts for
 age, achievements, Telegram availability, and request errors. The contact rules
@@ -215,7 +208,7 @@ numbered location files. Both commands still accept an explicit `--output` path.
 ## Data locations
 
 - `new_output/*_1.csv`, `*_2.csv`, ...: location-specific region contacts,
-  limited to 500 rows per file
+  reusing existing filenames; the last file can grow beyond 500 rows
 - `new_output/<location>.csv`: custom location searches
 - `new_output/.scraper-state/`: internal candidate queues, validation journals,
   and coverage status JSON; these contain runtime data and must not be committed

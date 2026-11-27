@@ -23,7 +23,7 @@ from githubscraper.ray_runner import run_parallel_scrape
 def show_banner() -> None:
     print("=" * 68)
     print("GitHub Location Scraper - Ray multi-process mode")
-    print("Each location has one search coordinator and five Ray profile workers.")
+    print(f"Each location has one search coordinator and {DEFAULT_VALIDATION_GATES} Ray profile workers.")
     print("=" * 68)
 
 
@@ -109,12 +109,10 @@ def _nonnegative_float_environment(name: str, default: float) -> float:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Scrape selected locations with five Ray workers each.")
-    parser.add_argument(
-        "--replace", action="store_true",
-        help="Revalidate accounts and replace existing CSVs after completion, using the same filenames.",
+    parser = argparse.ArgumentParser(
+        description=f"Replace location CSVs using {DEFAULT_VALIDATION_GATES} Ray profile workers each.",
     )
-    args = parser.parse_args(argv)
+    parser.parse_args(argv)
     load_env_file()
     log_path = setup_logging()
     log_environment_status("ray_interactive_agent")
@@ -142,8 +140,7 @@ def main(argv: list[str] | None = None) -> int:
         print("Candidate limit: none (processing until search partitions are exhausted)")
         print(f"Ray profile workers per location: {DEFAULT_VALIDATION_GATES}")
         print(f"Location CSV folder: {OUTPUT_DIR}")
-        if args.replace:
-            print("Output mode: replace existing CSV data after a complete scan; reuse existing filenames.")
+        print("Output mode: replace existing CSV data after a complete scan; reuse existing filenames.")
         if not token:
             print("Warning: GITHUB_TOKEN is not set; GitHub permits much lower API quotas.")
 
@@ -151,7 +148,6 @@ def main(argv: list[str] | None = None) -> int:
             region_ids=region_ids,
             delay_seconds=delay_seconds,
             token=token,
-            replace_output=args.replace,
         )
     except KeyboardInterrupt:
         print("\nStopped. Each worker saves region progress as it runs.", file=sys.stderr)
@@ -177,11 +173,11 @@ def main(argv: list[str] | None = None) -> int:
             resolved = result.resolved if result.resolved is not None else result.processed
             total = result.search_total if result.search_total is not None else "unknown"
             print(
-                f"{result.region_name}: {result.added} contacts {'validated for replacement' if args.replace else 'added'}, "
+                f"{result.region_name}: {result.added} contacts validated for replacement, "
                 f"{resolved} accounts resolved; GitHub search total: {total} ({status})"
             )
-            if args.replace and not result.completed:
-                print("Existing CSV data retained. Rerun with --replace to continue the staged scan.")
+            if not result.completed:
+                print("Existing CSV data retained. Rerun to continue the staged scan.")
     print(f"{saved_count} unique contacts saved in separate location CSVs under {OUTPUT_DIR}")
     return 1 if failed else 0
 

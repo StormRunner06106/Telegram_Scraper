@@ -57,10 +57,10 @@ def _accepted_outcome(
     )
 
 
-def test_region_runs_five_validation_gates_and_checks_each_user_once(tmp_path: Path) -> None:
-    users = _users(8)
-    first_wave = {user["username"] for user in users[:5]}
-    barrier = threading.Barrier(5)
+def test_region_runs_ten_validation_gates_and_checks_each_user_once(tmp_path: Path) -> None:
+    users = _users(18)
+    first_wave = {user["username"] for user in users[:10]}
+    barrier = threading.Barrier(10)
     lock = threading.Lock()
     active = 0
     peak_active = 0
@@ -145,8 +145,8 @@ def test_duplicate_and_existing_links_are_never_dispatched_to_two_gates(
                             resume=True,
                         )
 
-    assert sorted(assignments) == [(1, "duplicate"), (3, "unique")]
-    assert added == 2
+    assert sorted(assignments) == [(0, "existing"), (1, "duplicate"), (3, "unique")]
+    assert added == 3
     contacts = core.load_contact_family(output)
     assert len(contacts) == 3
     assert len({contact.link.casefold() for contact in contacts}) == 3
@@ -233,24 +233,16 @@ def test_resume_checkpoint_never_crosses_an_unfinished_gate(tmp_path: Path) -> N
     state_updates: list[tuple[int, int, bool, int]] = []
     run_errors: list[BaseException] = []
     output = tmp_path / "contacts.csv"
-    original_write_contacts = core.write_contacts
+    original_stage_contacts = core.ValidationJournal.stage_contacts
 
     def fake_validate(index, gate_id, user, region_id, delay_seconds, token):
         if index == 0 and not release_first.wait(timeout=5):
             raise TimeoutError("test did not release the first gate")
         return _accepted_outcome(index, gate_id, user)
 
-    def recording_write(
-        path: Path,
-        contacts: list[core.Contact],
-        retry_on_permission: bool = True,
-    ) -> None:
-        original_write_contacts(
-            path,
-            contacts,
-            retry_on_permission=retry_on_permission,
-        )
-        if len(contacts) >= 4:
+    def recording_stage(journal, contacts) -> None:
+        original_stage_contacts(journal, contacts)
+        if len(journal.replacement_contacts()) >= 4:
             later_rows_persisted.set()
 
     def run_scrape() -> None:
@@ -268,7 +260,7 @@ def test_resume_checkpoint_never_crosses_an_unfinished_gate(tmp_path: Path) -> N
         with patch("githubscraper.core.get_region_state", return_value=EMPTY_STATE):
             with patch("githubscraper.core.search_github_users", return_value=(users, False)):
                 with patch("githubscraper.core.validate_user_in_gate", side_effect=fake_validate):
-                    with patch("githubscraper.core.write_contacts", side_effect=recording_write):
+                    with patch.object(core.ValidationJournal, "stage_contacts", recording_stage):
                         with patch(
                             "githubscraper.core.update_region_state",
                             side_effect=lambda *args: state_updates.append(args),
@@ -277,9 +269,10 @@ def test_resume_checkpoint_never_crosses_an_unfinished_gate(tmp_path: Path) -> N
                             scraper_thread.start()
                             assert later_rows_persisted.wait(timeout=3)
 
-                            # Indices 1-4 are saved, but index 0 is still running.
+                            # Indices 1-4 are staged, but index 0 is still running.
                             # The resume cursor must therefore remain at zero.
                             assert not state_updates
+                            assert not list(tmp_path.glob("*.csv"))
 
                             release_first.set()
                             scraper_thread.join(timeout=5)

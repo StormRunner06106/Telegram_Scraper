@@ -112,7 +112,6 @@ def _run_region_worker(
     delay_seconds: float,
     token: str | None,
     validation_gates: int = DEFAULT_VALIDATION_GATES,
-    replace_output: bool = False,
 ) -> dict[str, Any]:
     """Execute one region inside a Ray worker process."""
     setup_logging(LOG_DIR / "regions" / f"region_{region_id}.txt")
@@ -131,7 +130,6 @@ def _run_region_worker(
             resume=True,
             validation_gates=validation_gates,
             executor_factory=RayValidationExecutor,
-            replace_output=replace_output,
         )
         state = get_region_state(region_id)
         status_path = Path(output_path).parent / ".scraper-state" / f"{Path(output_path).stem}.status.json"
@@ -171,7 +169,6 @@ def run_parallel_scrape(
     delay_seconds: float = 1.0,
     token: str | None = None,
     validation_gates: int = DEFAULT_VALIDATION_GATES,
-    replace_output: bool = False,
 ) -> tuple[list[WorkerResult], int]:
     """Return worker results and a unique contact count, keeping CSVs separate."""
     if not region_ids:
@@ -215,7 +212,6 @@ def run_parallel_scrape(
                 delay_seconds,
                 token,
                 validation_gates,
-                replace_output,
             )
         )
 

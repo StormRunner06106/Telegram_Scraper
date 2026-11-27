@@ -14,14 +14,14 @@ def ray_runtime():
     ray = pytest.importorskip("ray")
     started_here = not ray.is_initialized()
     if started_here:
-        # Five network workers must also work on a one-CPU Ray runtime.
+        # Ten network workers must also work on a one-CPU Ray runtime.
         ray.init(num_cpus=1, include_dashboard=False, log_to_driver=False)
     yield ray
     if started_here:
         ray.shutdown()
 
 
-def test_five_ray_processes_check_distinct_ids_and_resume_only_unresolved(
+def test_ten_ray_processes_check_distinct_ids_and_resume_only_unresolved(
     ray_runtime, monkeypatch, tmp_path,
 ):
     monkeypatch.setattr(core, "REGION_STATE_DIR", tmp_path / "states")
@@ -56,7 +56,7 @@ def test_five_ray_processes_check_distinct_ids_and_resume_only_unresolved(
     assert core.scrape_region(12, output, delay_seconds=0,
                               executor_factory=ray_runner.RayValidationExecutor) == 16
     evidence_files = list(tmp_path.glob("calls-*.jsonl"))
-    assert len(evidence_files) == 5  # Five distinct operating-system processes.
+    assert len(evidence_files) == 10  # Ten distinct operating-system processes.
     calls = [json.loads(line) for path in evidence_files for line in path.read_text().splitlines()]
     assert Counter(call["id"] for call in calls) == Counter(str(i) for i in range(1, 18))
     status_path = tmp_path / ".scraper-state/region.status.json"

@@ -36,7 +36,7 @@ GITHUB_SEARCH_RESULT_LIMIT = 1000
 MIN_GITHUB_BADGES = 3
 MIN_GITHUB_YEARS = 6
 MAX_GITHUB_YEARS = 20
-DEFAULT_VALIDATION_GATES = 5
+DEFAULT_VALIDATION_GATES = 10
 CONTACTS_PER_REGION_SHARD = 500
 CSV_PERMISSION_RETRY_MAX_SECONDS = 30
 GITHUB_PROFILE_URL_TEMPLATE = "https://github.com/{username}"
@@ -1480,7 +1480,7 @@ def validate_user_in_gate(
         telegram_full_name = ""
         telegram_error = f"Could not check Telegram for {username}: {error}"
     finally:
-        # Each gate owns its own pacing delay, so five gates can wait in parallel.
+        # Each gate owns its own pacing delay and can wait independently.
         if delay_seconds > 0:
             time.sleep(delay_seconds)
 
@@ -1649,7 +1649,7 @@ def scrape_region(
     resume: bool = True,
     validation_gates: int = DEFAULT_VALIDATION_GATES,
     *, executor_factory: Callable[..., Executor] = ThreadPoolExecutor,
-    replace_output: bool = False,
+    replace_output: bool = True,
 ) -> int:
     """Resume by profile identity, scoped to the output and qualification policy."""
     if validation_gates < 1:
@@ -1723,7 +1723,7 @@ def _scrape_region(
     validation_gates: int = DEFAULT_VALIDATION_GATES,
     *, journal: ValidationJournal,
     executor_factory: Callable[..., Executor] = ThreadPoolExecutor,
-    replace_output: bool = False,
+    replace_output: bool = True,
 ) -> int:
     """Scrape a region by ID with resume capability."""
     if validation_gates < 1:
@@ -2152,7 +2152,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Logical region CSV base path. By default a region-specific path "
-            "under new_output is used and split into 500-row shards."
+            "under new_output is used. Existing CSV filenames are reused."
         ),
     )
     region_parser.add_argument(
@@ -2174,10 +2174,6 @@ def parse_args() -> argparse.Namespace:
         "--no-resume",
         action="store_true",
         help="Start from beginning instead of resuming from saved state.",
-    )
-    region_parser.add_argument(
-        "--replace", action="store_true",
-        help="Revalidate all accounts and replace existing CSVs after a complete scan; no additional CSVs.",
     )
     region_parser.add_argument(
         "--github-token",
@@ -2228,7 +2224,6 @@ def main() -> int:
                 delay_seconds=args.delay,
                 token=args.github_token,
                 resume=not args.no_resume,
-                replace_output=args.replace,
             )
         except ValueError as error:
             print(error, file=sys.stderr)

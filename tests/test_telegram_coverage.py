@@ -113,4 +113,7 @@ def test_zero_matches_does_not_export_discovered_profiles(monkeypatch, tmp_path)
     monkeypatch.setattr(core, "count_github_badges", lambda _: 4)
     monkeypatch.setattr(core, "request_text", lambda *a, **kw: "you can contact @example right away")
     assert core.scrape_region(12, tmp_path / "dallas.csv", delay_seconds=0) == 0
-    assert not list(tmp_path.rglob("*.csv"))
+    csvs = list(tmp_path.rglob("*.csv"))
+    assert len(csvs) == 1
+    assert core.load_contacts(csvs[0]) == []
+    assert core.read_csv(csvs[0])[0] == core.CSV_FIELDNAMES
