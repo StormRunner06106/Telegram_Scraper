@@ -149,4 +149,5 @@ def test_each_ray_region_worker_uses_five_validation_gates(tmp_path: Path, monke
         resume=True,
         validation_gates=core.DEFAULT_VALIDATION_GATES,
         executor_factory=RayValidationExecutor,
+        replace_output=False,
     )

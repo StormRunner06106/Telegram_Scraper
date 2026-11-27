@@ -1280,6 +1280,44 @@ class RegionContactCsvStore:
         return persisted_keys
 
 
+class ReplacementContactCsvStore:
+    """Stage refreshed contacts in SQLite, then reuse the existing CSV names."""
+
+    def __init__(self, base_path: Path, journal: ValidationJournal):
+        self.base_path = base_path
+        self.journal = journal
+        self.shard_paths = ([base_path] if base_path.exists() else []) + contact_shard_paths(base_path)
+        if not self.shard_paths:
+            self.shard_paths = [contact_shard_path(base_path, 1)]
+        self._contacts = {
+            row["link"].casefold(): Contact(**row) for row in journal.replacement_contacts()
+        }
+
+    @property
+    def link_keys(self) -> set[str]:
+        return set(self._contacts)
+
+    def append_unique(self, contacts: list[Contact]) -> set[str]:
+        fresh = {contact.link.casefold(): contact for contact in contacts
+                 if contact.link.casefold() not in self._contacts}
+        self.journal.stage_contacts([asdict(contact) for contact in fresh.values()])
+        self._contacts.update(fresh)
+        return set(fresh)
+
+    def publish(self) -> None:
+        contacts = list(self._contacts.values())
+        for index, path in enumerate(self.shard_paths):
+            # Existing families keep their filenames. The last file can grow
+            # past 500 rows so replacement never needs an additional CSV.
+            start = index * CONTACTS_PER_REGION_SHARD
+            end = start + CONTACTS_PER_REGION_SHARD if index < len(self.shard_paths) - 1 else None
+            write_contacts(path, contacts[start:end])
+        # Old recovery temps must not resurrect superseded contacts on resume.
+        for path in failed_contact_temp_paths(self.base_path):
+            path.unlink(missing_ok=True)
+        self.journal.publish_decisions(self.base_path)
+
+
 def upsert_contact(path: Path, contacts: list[Contact], contact: Contact) -> list[Contact]:
     updated_contacts = []
     replaced = False
@@ -1611,6 +1649,7 @@ def scrape_region(
     resume: bool = True,
     validation_gates: int = DEFAULT_VALIDATION_GATES,
     *, executor_factory: Callable[..., Executor] = ThreadPoolExecutor,
+    replace_output: bool = False,
 ) -> int:
     """Resume by profile identity, scoped to the output and qualification policy."""
     if validation_gates < 1:
@@ -1665,11 +1704,11 @@ def scrape_region(
             message = f"{region.get('name', region_id)}: run lock acquired; reloading saved progress."
             print(message, flush=True)
             LOGGER.info(message)
-        journal = ValidationJournal(output_path, policy, resume)
+        journal = ValidationJournal(output_path, policy, resume, replacement=replace_output)
         try:
             return _scrape_region(region_id, output_path, max_results, delay_seconds,
                                   token, resume, validation_gates, journal=journal,
-                                  executor_factory=executor_factory)
+                                  executor_factory=executor_factory, replace_output=replace_output)
         finally:
             journal.close()
 
@@ -1684,6 +1723,7 @@ def _scrape_region(
     validation_gates: int = DEFAULT_VALIDATION_GATES,
     *, journal: ValidationJournal,
     executor_factory: Callable[..., Executor] = ThreadPoolExecutor,
+    replace_output: bool = False,
 ) -> int:
     """Scrape a region by ID with resume capability."""
     if validation_gates < 1:
@@ -1710,7 +1750,12 @@ def _scrape_region(
     
     state_obj = get_region_state(region_id)
     normalized_location = normalize_location(location)
-    contact_store = RegionContactCsvStore(output_path)
+    contact_store = (ReplacementContactCsvStore(output_path, journal) if replace_output
+                     else RegionContactCsvStore(output_path))
+    original_saved_count = len(load_contact_family(output_path)) if replace_output else 0
+    if replace_output:
+        print("Replacement mode: keeping current CSVs until validation completes; "
+              f"replacement targets: {', '.join(str(path) for path in contact_store.shard_paths)}")
     assigned_links = contact_store.link_keys
     completed_keys = journal.completed(assigned_links)
     start_index = 0
@@ -1719,7 +1764,7 @@ def _scrape_region(
         print("Legacy numeric checkpoint cannot safely identify processed profiles; "
               "rescanning candidates and retaining existing contacts.")
     print(f"Resume journal: {len(completed_keys)} validated profiles; "
-          f"{len(assigned_links)} saved contacts.")
+          f"{len(assigned_links)} {'staged' if replace_output else 'saved'} contacts.")
     search_target = None if max_results is None else len(completed_keys) + len(assigned_links) + max_results
     LOGGER.info(
         "Region search target region_id=%s saved_index=%s batch_limit=%s search_target=%s",
@@ -1739,7 +1784,9 @@ def _scrape_region(
     else:
         journal.write_status({
             "region_id": region_id, "stage": "discovering", "search_complete": False,
-            "validation_complete": False, "saved_contacts": len(contact_store.link_keys),
+            "validation_complete": False,
+            "saved_contacts": original_saved_count if replace_output else len(contact_store.link_keys),
+            "output_mode": "replace" if replace_output else "resume",
         })
         try:
             github_users, has_more = search_github_users(
@@ -1807,6 +1854,8 @@ def _scrape_region(
             return
         last_reported_checks = checked
         resolved = len(candidate_keys) - len(pending_keys)
+        staging = replace_output and stage != "complete"
+        saved_count = original_saved_count if staging else len(contact_store.link_keys)
         journal.write_status({
             "region_id": region_id, "stage": stage,
             "discovered_profiles": len(candidate_keys), "search_complete": not has_more,
@@ -1814,12 +1863,16 @@ def _scrape_region(
             "discovery_shortfall": max(0, (search_total or 0) - len(candidate_keys)),
             "resolved_profiles": resolved, "pending_profiles": len(pending_keys),
             "checked_this_run": checked, "outcomes_this_run": dict(rejection_counts),
-            "saved_contacts": len(contact_store.link_keys),
+            "saved_contacts": saved_count,
+            "output_mode": "replace" if replace_output else "resume",
+            "contacts_staged": staging,
+            "staged_contacts": len(contact_store.link_keys) if staging else 0,
             "validation_complete": stage == "complete",
         })
         print(f"Coverage: GitHub total={search_total if search_total is not None else 'unknown'}; "
               f"{resolved}/{len(candidate_keys)} profiles resolved; "
-              f"{len(pending_keys)} pending; {len(contact_store.link_keys)} saved contacts.")
+              f"{len(pending_keys)} pending; {saved_count} saved contacts."
+              + (f" {len(contact_store.link_keys)} contacts staged for replacement." if staging else ""))
 
     report_coverage("validating", force=True)
 
@@ -1992,6 +2045,14 @@ def _scrape_region(
     is_complete = (processed_all_github_users and not has_more
                    and not stopped_for_rate_limit and not request_failures and not pending_keys)
 
+    if is_complete and replace_output:
+        report_coverage("replacing", force=True)
+        try:
+            contact_store.publish()
+        except BaseException:
+            update_region_state(region_id, current_index, False, total_processed)
+            report_coverage("interrupted", force=True)
+            raise
     update_region_state(region_id, current_index, is_complete, total_processed)
     report_coverage("complete" if is_complete else "incomplete", force=True)
 
@@ -2003,7 +2064,11 @@ def _scrape_region(
         visible_remaining = max(0, len(github_users) - current_index)
         print(f"Progress saved. {visible_remaining} users currently available after the saved index.")
 
-    print(f"Upserted {added} leads to {output_path}")
+    if replace_output:
+        print(f"{'Replaced CSV data with' if is_complete else 'Staged for replacement:'} "
+              f"{len(contact_store.link_keys)} qualified contacts.")
+    else:
+        print(f"Upserted {added} leads to {output_path}")
     if contact_store.shard_paths:
         print(
             "Region CSV shards: "
@@ -2111,6 +2176,10 @@ def parse_args() -> argparse.Namespace:
         help="Start from beginning instead of resuming from saved state.",
     )
     region_parser.add_argument(
+        "--replace", action="store_true",
+        help="Revalidate all accounts and replace existing CSVs after a complete scan; no additional CSVs.",
+    )
+    region_parser.add_argument(
         "--github-token",
         default=os.getenv("GITHUB_TOKEN"),
         help="Optional GitHub token. Defaults to the GITHUB_TOKEN environment variable.",
@@ -2159,6 +2228,7 @@ def main() -> int:
                 delay_seconds=args.delay,
                 token=args.github_token,
                 resume=not args.no_resume,
+                replace_output=args.replace,
             )
         except ValueError as error:
             print(error, file=sys.stderr)

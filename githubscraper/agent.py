@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+import argparse
 from collections.abc import Callable
 
 from githubscraper.core import (
@@ -107,7 +108,13 @@ def _nonnegative_float_environment(name: str, default: float) -> float:
     return value
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Scrape selected locations with five Ray workers each.")
+    parser.add_argument(
+        "--replace", action="store_true",
+        help="Revalidate accounts and replace existing CSVs after completion, using the same filenames.",
+    )
+    args = parser.parse_args(argv)
     load_env_file()
     log_path = setup_logging()
     log_environment_status("ray_interactive_agent")
@@ -135,6 +142,8 @@ def main() -> int:
         print("Candidate limit: none (processing until search partitions are exhausted)")
         print(f"Ray profile workers per location: {DEFAULT_VALIDATION_GATES}")
         print(f"Location CSV folder: {OUTPUT_DIR}")
+        if args.replace:
+            print("Output mode: replace existing CSV data after a complete scan; reuse existing filenames.")
         if not token:
             print("Warning: GITHUB_TOKEN is not set; GitHub permits much lower API quotas.")
 
@@ -142,6 +151,7 @@ def main() -> int:
             region_ids=region_ids,
             delay_seconds=delay_seconds,
             token=token,
+            replace_output=args.replace,
         )
     except KeyboardInterrupt:
         print("\nStopped. Each worker saves region progress as it runs.", file=sys.stderr)
@@ -167,9 +177,11 @@ def main() -> int:
             resolved = result.resolved if result.resolved is not None else result.processed
             total = result.search_total if result.search_total is not None else "unknown"
             print(
-                f"{result.region_name}: {result.added} contacts added, "
+                f"{result.region_name}: {result.added} contacts {'validated for replacement' if args.replace else 'added'}, "
                 f"{resolved} accounts resolved; GitHub search total: {total} ({status})"
             )
+            if args.replace and not result.completed:
+                print("Existing CSV data retained. Rerun with --replace to continue the staged scan.")
     print(f"{saved_count} unique contacts saved in separate location CSVs under {OUTPUT_DIR}")
     return 1 if failed else 0
 

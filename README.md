@@ -26,6 +26,27 @@ GitHub API quotas than anonymous requests.
 python gscraper.py
 ```
 
+To recheck a location and **replace its existing CSV data**, run:
+
+```bash
+python gscraper.py --replace
+```
+
+Select one location and choose **19 (Minneapolis, MN)** for the Minneapolis rerun.
+This reuses `new_output/19_minneapolis_mn_1.csv` when that is the existing file.
+It revalidates previously accepted and rejected accounts, stages results in an
+internal SQLite journal, and replaces the CSV only after discovery and validation
+complete. An interrupted or incomplete scan leaves the current CSV available;
+rerun with `--replace` to continue the staged work. After a completed replacement,
+the next `--replace` starts a fresh check.
+
+Replacement mode reuses all existing filenames, clears stale rows, and creates
+no additional CSVs for an existing location. If results grow, the last existing
+file can exceed 500 rows. If a file is locked, the writer waits for that file
+instead of creating another. Empty results produce a header-only CSV. Ordinary
+runs without `--replace` retain the resume and shard behavior described below.
+The direct CLI also supports `python github_scraper.py region 19 --replace`.
+
 On Linux and macOS, an interactive run automatically opens or attaches to a
 `tmux` session named `gscraper`. Detach without stopping the workers by pressing
 `Ctrl-b`, then `d`, and reconnect later with:
