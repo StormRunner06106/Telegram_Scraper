@@ -12,7 +12,7 @@ import os
 import re
 import sys
 import time
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, Executor, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from http.client import HTTPException
 from html import unescape
@@ -22,7 +22,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from ssl import SSLError
 from threading import Lock, get_ident
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -613,7 +613,16 @@ def build_location_query(location: str) -> str:
     parts = [part.strip() for part in location.split(",") if part.strip()]
     if not parts or any(char in parts[0] for char in '"\r\n'):
         raise ValueError("Location must be nonempty text without quotes or newlines.")
-    return f'type:user location:"{parts[0]}"'
+    return f'location:"{parts[0]}"'
+
+
+class SearchUsers(list[dict[str, str]]):
+    """Candidates with the search total, kept separate from validated contacts."""
+
+    def __init__(self, users=(), *, total_count: int, count_incomplete: bool = False):
+        super().__init__(users)
+        self.total_count = total_count
+        self.count_incomplete = count_incomplete
 
 
 @dataclass(frozen=True)
@@ -640,7 +649,7 @@ class TimeRange:
         return f"created:{self.start:%Y-%m-%dT%H:%M:%S+00:00}..{self.end:%Y-%m-%dT%H:%M:%S+00:00}"
 
 
-def search_github_users_single_query(location: str, additional_filters: str, token: str | None = None) -> tuple[list[dict[str, str]], bool]:
+def search_github_users_single_query(location: str, additional_filters: str, token: str | None = None) -> tuple[SearchUsers, bool]:
     """Read a partition; report caps, timeouts and short/duplicate pages honestly.
 
     Crowded parents only need their first page: their children will cover the
@@ -662,6 +671,8 @@ def search_github_users_single_query(location: str, additional_filters: str, tok
                     user = {"username": item["login"], "github_url": item["html_url"]}
                     if item.get("id") is not None:
                         user["id"] = str(item["id"])
+                    if item.get("type"):
+                        user["type"] = item["type"]
                     users[candidate_key(user)] = user
             if not data.get("incomplete_results", False):
                 return data, False
@@ -675,7 +686,8 @@ def search_github_users_single_query(location: str, additional_filters: str, tok
     LOGGER.info("Search partition query=%s total=%s capped=%s incomplete=%s",
                 query, total_count, capped, incomplete)
     if capped or incomplete:
-        return list(users.values()), True
+        return SearchUsers(users.values(), total_count=total_count,
+                           count_incomplete=incomplete), True
 
     for page in range(2, (total_count + 99) // 100 + 1):
         data, page_incomplete = fetch_page(page)
@@ -683,7 +695,8 @@ def search_github_users_single_query(location: str, additional_filters: str, tok
     # Changed search indexes, duplicate pages, or a missing page must trigger a
     # narrower search instead of silently declaring this partition complete.
     incomplete |= len(users) != total_count
-    return list(users.values()), incomplete
+    return SearchUsers(users.values(), total_count=total_count,
+                       count_incomplete=incomplete), incomplete
 
 
 def years_ago(current: datetime, years: int) -> date:
@@ -742,7 +755,7 @@ def search_github_users(
     location: str,
     max_results: int | None = None,
     token: str | None = None,
-) -> tuple[list[dict[str, str]], bool]:
+) -> tuple[SearchUsers, bool]:
     """Enumerate all public location matches through adaptive date partitions.
 
     A True second result means coverage is incomplete; it is never disguised
@@ -751,35 +764,64 @@ def search_github_users(
     """
     if max_results is not None and max_results < 1:
         raise ValueError("max_results must be at least 1.")
-    all_users: dict[str, dict[str, str]] = {}
-    pending = deque((partition, "") for partition in created_date_ranges())
-    has_more = False
     print(f"Discovering all public profiles matching {build_location_query(location)}...")
-    while pending:
-        partition, follower_filter = pending.popleft()
-        filters = f"{follower_filter} {partition.query}".strip()
-        users, incomplete = search_github_users_single_query(location, filters, token)
-        for user in users:
+    # Match the web query before subdividing. Its total includes organizations;
+    # qualification happens later, so discovery never silently excludes them.
+    initial, incomplete = search_github_users_single_query(location, "", token)
+    expected_total = initial.total_count
+    print(f"GitHub search total: {expected_total} accounts (personal and organization).")
+    all_users = {candidate_key(user): user for user in initial}
+
+    def result(has_more: bool) -> tuple[SearchUsers, bool]:
+        users = list(all_users.values())
+        if max_results is not None:
+            has_more |= len(users) > max_results
+            users = users[:max_results]
+        return SearchUsers(users, total_count=expected_total), has_more
+
+    if not incomplete or (max_results is not None and len(all_users) >= max_results):
+        return result(incomplete)
+
+    # Reconcile twice at most: GitHub's search index is mutable, and even
+    # individually complete partitions can disagree with the overall count.
+    for discovery_pass in range(2):
+        pending = deque((partition, "") for partition in created_date_ranges())
+        has_more = False
+        while pending:
+            partition, follower_filter = pending.popleft()
+            filters = f"{follower_filter} {partition.query}".strip()
+            users, incomplete = search_github_users_single_query(location, filters, token)
+            for user in users:
+                all_users[candidate_key(user)] = user
+            print(f"  {filters}: {len(users)} profiles; {len(all_users)} unique discovered")
+            if max_results is not None and len(all_users) >= max_results:
+                return result(True)
+            if incomplete:
+                children = split_search_range(partition)
+                if children:
+                    pending.extendleft((child, follower_filter) for child in reversed(children))
+                elif not follower_filter:
+                    pending.extendleft((partition, followers) for followers in FOLLOWER_RANGES)
+                else:
+                    has_more = True
+                    LOGGER.warning("Unresolved search partition location=%s filters=%s", location, filters)
+                    print(f"  INCOMPLETE: GitHub still limits or truncates {filters}", file=sys.stderr)
+            time.sleep(0.5)
+
+        latest, _ = search_github_users_single_query(location, "", token)
+        expected_total = max(expected_total, latest.total_count)
+        for user in latest:
             all_users[candidate_key(user)] = user
-        print(f"  {filters}: {len(users)} profiles; {len(all_users)} unique discovered")
-        if max_results is not None and len(all_users) >= max_results:
-            return list(all_users.values())[:max_results], (
-                has_more or incomplete or bool(pending) or len(all_users) > max_results
-            )
-        if incomplete:
-            children = split_search_range(partition)
-            if children:
-                # Smaller, disjoint ranges cover every second, including boundaries.
-                pending.extendleft((child, follower_filter) for child in reversed(children))
-            elif not follower_filter:
-                pending.extendleft((partition, followers) for followers in FOLLOWER_RANGES)
-            else:
-                has_more = True
-                LOGGER.warning("Unresolved search partition location=%s filters=%s", location, filters)
-                print(f"  INCOMPLETE: GitHub still limits or truncates {filters}", file=sys.stderr)
-        time.sleep(0.5)
-    print(f"Discovered {len(all_users)} unique public profiles; search complete={not has_more}.")
-    return list(all_users.values()), has_more
+        count_missing = max(0, expected_total - len(all_users))
+        has_more |= latest.count_incomplete or bool(count_missing)
+        if not count_missing:
+            break
+        print(f"Search coverage shortfall: {count_missing} accounts; "
+              + ("retrying discovery." if discovery_pass == 0 else "coverage remains incomplete."))
+
+    print(f"Discovered {len(all_users)}/{expected_total} unique public accounts; "
+          f"search complete={not has_more}.")
+    return result(has_more)
 
 
 def get_github_profile(username: str, token: str | None = None) -> dict[str, Any]:
@@ -1313,6 +1355,10 @@ def validate_user_in_gate(
     context = f"region_id={region_id} gate={gate_id} index={index} username={username}"
     LOGGER.info("Validation gate started %s", context)
 
+    if user.get("type", "User") != "User":
+        return ValidationOutcome(index, gate_id, username, github_url, None,
+                                 f"Skipped non-personal account: {username}", reason="account_type")
+
     try:
         profile = get_github_profile(username, token=token)
     except GitHubRateLimitError:
@@ -1487,6 +1533,10 @@ def scrape(
 
         processed += 1
 
+        if user.get("type", "User") != "User":
+            print(f"Skipped non-personal account: {username}")
+            continue
+
         try:
             profile = get_github_profile(username, token=token)
         except GitHubRateLimitError as error:
@@ -1560,6 +1610,7 @@ def scrape_region(
     token: str | None = None,
     resume: bool = True,
     validation_gates: int = DEFAULT_VALIDATION_GATES,
+    *, executor_factory: Callable[..., Executor] = ThreadPoolExecutor,
 ) -> int:
     """Resume by profile identity, scoped to the output and qualification policy."""
     if validation_gates < 1:
@@ -1617,7 +1668,8 @@ def scrape_region(
         journal = ValidationJournal(output_path, policy, resume)
         try:
             return _scrape_region(region_id, output_path, max_results, delay_seconds,
-                                  token, resume, validation_gates, journal=journal)
+                                  token, resume, validation_gates, journal=journal,
+                                  executor_factory=executor_factory)
         finally:
             journal.close()
 
@@ -1631,6 +1683,7 @@ def _scrape_region(
     resume: bool = True,
     validation_gates: int = DEFAULT_VALIDATION_GATES,
     *, journal: ValidationJournal,
+    executor_factory: Callable[..., Executor] = ThreadPoolExecutor,
 ) -> int:
     """Scrape a region by ID with resume capability."""
     if validation_gates < 1:
@@ -1680,7 +1733,7 @@ def _scrape_region(
         candidate_key(user) not in completed_keys and user["github_url"].casefold() not in assigned_links
         for user in cached[0]
     )
-    if pending_cached:
+    if pending_cached and max_results is not None:
         github_users, has_more = cached
         print(f"Continuing the saved validation queue of {len(github_users)} profiles.")
     else:
@@ -1699,6 +1752,17 @@ def _scrape_region(
         except BaseException:
             journal.write_status({"region_id": region_id, "stage": "interrupted", "validation_complete": False})
             raise
+        # Unlimited runs always refresh discovery. Keep unfinished candidates
+        # from an interrupted run even if the live search index has changed.
+        if cached:
+            refreshed = {candidate_key(user): user for user in github_users}
+            for user in cached[0]:
+                if candidate_key(user) not in completed_keys:
+                    refreshed.setdefault(candidate_key(user), user)
+            if isinstance(github_users, SearchUsers):
+                github_users = SearchUsers(refreshed.values(), total_count=github_users.total_count)
+            else:
+                github_users = list(refreshed.values())
         journal.save_candidates(github_users, has_more)
 
     print(f"Found {len(github_users)} GitHub users total.")
@@ -1727,6 +1791,8 @@ def _scrape_region(
     rejection_counts: Counter[str] = Counter()
     request_failures = 0
     candidate_keys = {candidate_key(user) for user in github_users}
+    assigned_keys = set(completed_keys)
+    search_total = journal.search_total()
     pending_keys = {
         candidate_key(user) for user in github_users
         if candidate_key(user) not in completed_keys
@@ -1744,12 +1810,15 @@ def _scrape_region(
         journal.write_status({
             "region_id": region_id, "stage": stage,
             "discovered_profiles": len(candidate_keys), "search_complete": not has_more,
+            "github_search_total": search_total,
+            "discovery_shortfall": max(0, (search_total or 0) - len(candidate_keys)),
             "resolved_profiles": resolved, "pending_profiles": len(pending_keys),
             "checked_this_run": checked, "outcomes_this_run": dict(rejection_counts),
             "saved_contacts": len(contact_store.link_keys),
             "validation_complete": stage == "complete",
         })
-        print(f"Coverage: {resolved}/{len(candidate_keys)} profiles resolved; "
+        print(f"Coverage: GitHub total={search_total if search_total is not None else 'unknown'}; "
+              f"{resolved}/{len(candidate_keys)} profiles resolved; "
               f"{len(pending_keys)} pending; {len(contact_store.link_keys)} saved contacts.")
 
     report_coverage("validating", force=True)
@@ -1809,7 +1878,7 @@ def _scrape_region(
         if advanced:
             update_region_state(region_id, current_index, False, total_processed)
 
-    executor = ThreadPoolExecutor(
+    executor = executor_factory(
         max_workers=validation_gates,
         thread_name_prefix=f"region-{region_id}-gate",
     )
@@ -1829,7 +1898,7 @@ def _scrape_region(
                 github_url = user["github_url"]
                 link_key = github_url.casefold()
 
-                if link_key in assigned_links or candidate_key(user) in completed_keys:
+                if link_key in assigned_links or candidate_key(user) in assigned_keys:
                     completed_outcomes[candidate_index] = ValidationOutcome(
                         index=candidate_index,
                         gate_id=None,
@@ -1842,6 +1911,7 @@ def _scrape_region(
                     continue
 
                 assigned_links.add(link_key)
+                assigned_keys.add(candidate_key(user))
                 gate_id = free_gate_ids.pop(0)
                 checks_assigned += 1
                 print(
@@ -1944,7 +2014,9 @@ def _scrape_region(
         print(f"{request_failures} request failures remain retryable on the next run.")
     LOGGER.info("Validation summary region_id=%s outcomes=%s saved_contacts=%s",
                 region_id, dict(rejection_counts), len(contact_store.link_keys))
-    print(f"Total processed: {total_processed} users")
+    print(f"Accounts resolved: {len(candidate_keys) - len(pending_keys)}/{len(candidate_keys)}; "
+          f"checked this run: {sum(rejection_counts.values())}; "
+          f"GitHub search total: {search_total if search_total is not None else 'unknown'}")
     LOGGER.info(
         "Region scrape batch finished region_id=%s current_index=%s total_processed=%s "
         "checked_this_run=%s leads_added=%s validation_gates=%s",

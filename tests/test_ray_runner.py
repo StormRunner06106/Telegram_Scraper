@@ -7,6 +7,7 @@ from githubscraper import core
 from githubscraper.agent import select_regions_for_processes
 from githubscraper.ray_runner import (
     WorkerResult,
+    RayValidationExecutor,
     _run_region_worker,
     merge_contact_files,
     merge_worker_outputs,
@@ -147,4 +148,5 @@ def test_each_ray_region_worker_uses_five_validation_gates(tmp_path: Path, monke
         token="token",
         resume=True,
         validation_gates=core.DEFAULT_VALIDATION_GATES,
+        executor_factory=RayValidationExecutor,
     )

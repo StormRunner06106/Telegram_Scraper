@@ -40,23 +40,28 @@ the current terminal because native `tmux` is unavailable.
 
 On startup the runner:
 
-1. Asks how many processes to run.
-2. Shows the full location list for process 1.
-3. Removes that selection before showing the list for process 2, and repeats.
-4. Starts one Ray worker per selected location.
-5. Runs five concurrent validation gates inside every Ray worker. Each gate
-   checks a different user through the profile-age, achievement, and Telegram
-   filters.
+1. Asks how many locations to run.
+2. Shows the full location list for the first selection.
+3. Removes that selection before showing the next location list, and repeats.
+4. Starts a Ray coordinator per selected location. It queries GitHub's location
+   search total, then enumerates the matching accounts into an internal queue.
+5. Starts five Ray profile worker processes per location after discovery. The
+   coordinator gives each idle worker one distinct account to check through
+   the account-type, profile-age, achievement, and Telegram filters.
 6. Writes location-named CSVs under `new_output/` and an independent resume-state
-   file per worker. Partial results stay in their location files if interrupted.
+   file per location. Partial results stay in their location files if interrupted.
 7. Reports the saved contact count. Runs do not merge into `contacts.csv`.
 
-Gate threads never write CSV files directly. Their region coordinator assigns
-each GitHub link once and serializes and atomically replaces the region CSV.
+Profile workers never write CSV files directly. Their region coordinator assigns
+each GitHub account ID once (with case-insensitive links as a legacy fallback),
+including when different search pages return renamed logins for the same ID.
+It serializes and atomically replaces the region CSV.
 An identity journal under `new_output/.scraper-state/` records each successful
 validation after its contact is durable. Resume uses GitHub account IDs (or
 profile links for legacy candidates), so changed search ordering cannot skip
-profiles. Request failures remain retryable. Deleted contact rows are checked
+profiles. Ray does not automatically replay failed worker tasks. Request failures
+and work interrupted before its decision was saved remain retryable on the next
+run; completed decisions are skipped. Deleted contact rows are checked
 again on the next run. Independent runs targeting the same output are serialized
 with a region run lock. If another process already owns that region, the new
 worker waits without a timeout, reports the owner's last saved coverage every
@@ -85,7 +90,7 @@ Canada and the United Kingdom can be selected country-wide. Toronto, Vancouver,
 Montreal, Ottawa, Calgary, London, Manchester, Edinburgh, Bristol, and Cambridge
 are also available alongside the existing U.S. cities.
 
-There is no application-level candidate limit. Each process continues until all
+There is no application-level candidate limit. Each location continues until all
 supported search partitions for its location have been enumerated and checked.
 Configure the delay between profile checks in `.env` when needed:
 
@@ -97,9 +102,10 @@ The delay is applied independently by each gate after its Telegram check, so
 one region can have up to five validation requests in flight. With multiple
 selected regions, total validation concurrency is `region count × 5`.
 
-Progress is resumable. An interrupted run finishes its internal candidate queue
-and skips identities already validated for that output and filter policy.
-After that queue is complete, the next run searches again to find new profiles.
+Progress is resumable. Each unlimited run refreshes discovery, retains unfinished
+accounts from the saved queue, and skips identities already validated for that
+output and filter policy. Explicitly capped test runs reuse a pending queue.
+The upgrade from personal-only discovery preserves existing validation decisions.
 Old numeric checkpoints are
 rescanned once because they cannot identify which profiles were checked; saved
 contacts are retained and deduplicated. `--no-resume` clears validation history
@@ -195,7 +201,8 @@ numbered location files. Both commands still accept an explicit `--output` path.
 - `data/output/`: historical exports; new runs do not update `contacts.csv`
 - `data/state/regions/*.json`: latest worker progress counters (not resume offsets)
 - `data/logs/github_scraper.txt`: main-process runtime log
-- `data/logs/regions/region_<id>.txt`: individual Ray worker logs
+- `data/logs/regions/region_<id>.txt`: location coordinator logs
+- `data/logs/regions/region-<id>-gate-<n>.txt`: Ray profile worker logs
 
 ## API behavior
 
@@ -205,14 +212,25 @@ backoff. Discovery covers all account creation dates, including recent accounts
 and pre-2008 accounts. GitHub Search exposes at most 1,000 results per query;
 crowded date ranges are divided down to seconds, with follower partitions as a
 fallback. Timed-out search pages are retried, and missing/duplicate pages trigger
-subdivision instead of silently reporting completion. Unresolved partitions are
-reported as incomplete and prevent a region from being marked complete.
+subdivision instead of silently reporting completion. Discovery checks its unique
+account count against the unpartitioned query's total before and after enumeration.
+A shortfall triggers one additional discovery pass; unresolved shortfalls,
+partitions, and request failures prevent a region from being marked complete.
+Coverage reports distinguish GitHub's search total, discovered accounts, resolved
+accounts (saved or filtered), pending accounts, and saved contacts. These counts
+are also written to the internal coverage status JSON. GitHub's search index can
+change during a run; this is not a snapshot or a guarantee against index omissions.
 
 City searches use one location qualifier: Dallas, TX becomes
-`type:user location:"Dallas"`. Multiple `location:` qualifiers combine as
+`location:"Dallas"`. Multiple `location:` qualifiers combine as
 alternatives on GitHub: adding `location:Texas` also finds profiles elsewhere
 in Texas. The single city term includes users writing Dallas alone, Dallas TX,
-or Dallas Texas. Country-wide searches keep the country term. Locations are
+or Dallas Texas. Country-wide searches keep the country term. This matches a
+GitHub web user search without `type:user`, so both personal and organization
+accounts are enumerated. Organizations are counted and explicitly rejected by
+the account-type filter; they cannot become personal Telegram contacts. For
+example, a web count near 12.8k can include about 600 organizations beyond about
+12.2k personal accounts. Locations are
 self-reported text; the API does not establish physical residence, distinguish
 every same-named city, infer missing locations, or expose private profiles.
 "Complete" means the supported public search partitions were exhausted, not

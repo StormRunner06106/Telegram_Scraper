@@ -22,7 +22,7 @@ from githubscraper.ray_runner import run_parallel_scrape
 def show_banner() -> None:
     print("=" * 68)
     print("GitHub Location Scraper - Ray multi-process mode")
-    print("One independent worker process is started for each selected location.")
+    print("Each location has one search coordinator and five Ray profile workers.")
     print("=" * 68)
 
 
@@ -30,11 +30,11 @@ def input_process_count(
     available_locations: int,
     input_fn: Callable[[str], str] = input,
 ) -> int | None:
-    """Ask for the number of unique location workers before other onboarding."""
+    """Ask for the number of unique locations before other onboarding."""
     while True:
         try:
             raw_value = input_fn(
-                f"How many processes do you want to run? (1-{available_locations}, or q to quit): "
+                f"How many locations do you want to run? (1-{available_locations}, or q to quit): "
             ).strip()
         except EOFError:
             return None
@@ -55,13 +55,13 @@ def select_regions_for_processes(
     process_count: int,
     input_fn: Callable[[str], str] = input,
 ) -> list[int] | None:
-    """Select a different location for each process, hiding prior choices."""
+    """Select distinct locations, hiding prior choices."""
     remaining = load_regions()
     selected: list[int] = []
 
     for process_number in range(1, process_count + 1):
         while True:
-            print(f"\nLocation for process {process_number} of {process_count}")
+            print(f"\nLocation {process_number} of {process_count}")
             print(f"{'ID':<5} {'Location':<38} {'Country':<20}")
             print("-" * 68)
             for region in remaining:
@@ -85,12 +85,12 @@ def select_regions_for_processes(
 
             chosen = next((region for region in remaining if int(region["id"]) == region_id), None)
             if chosen is None:
-                print("That location is unavailable or already assigned to another process.")
+                print("That location is unavailable or already selected.")
                 continue
 
             selected.append(region_id)
             remaining.remove(chosen)
-            print(f"Process {process_number}: {chosen['name']}")
+            print(f"Location {process_number}: {chosen['name']}")
             break
 
     return selected
@@ -133,7 +133,7 @@ def main() -> int:
 
         print("\nStarting Ray workers...")
         print("Candidate limit: none (processing until search partitions are exhausted)")
-        print(f"Validation gates per Ray worker: {DEFAULT_VALIDATION_GATES}")
+        print(f"Ray profile workers per location: {DEFAULT_VALIDATION_GATES}")
         print(f"Location CSV folder: {OUTPUT_DIR}")
         if not token:
             print("Warning: GITHUB_TOKEN is not set; GitHub permits much lower API quotas.")
@@ -164,9 +164,11 @@ def main() -> int:
             )
         else:
             status = "complete" if result.completed else "progress saved"
+            resolved = result.resolved if result.resolved is not None else result.processed
+            total = result.search_total if result.search_total is not None else "unknown"
             print(
                 f"{result.region_name}: {result.added} contacts added, "
-                f"{result.processed} users processed ({status})"
+                f"{resolved} accounts resolved; GitHub search total: {total} ({status})"
             )
     print(f"{saved_count} unique contacts saved in separate location CSVs under {OUTPUT_DIR}")
     return 1 if failed else 0

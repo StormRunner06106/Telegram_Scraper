@@ -1,4 +1,4 @@
-# Ray Core runs one independent scraper process per selected location.
+# Ray Core runs a search coordinator and five profile workers per location.
 ray>=2.40,<3
 
 # Test runner used by the documented verification command.

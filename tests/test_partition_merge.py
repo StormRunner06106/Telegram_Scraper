@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from githubscraper.core import DateRange, search_github_users
+from githubscraper.core import DateRange, SearchUsers, search_github_users
 
 
 def _fake_users(count: int, prefix: str) -> list[dict[str, str]]:
@@ -23,6 +23,8 @@ def test_capped_partition_users_are_kept_before_splitting() -> None:
     quiet_range = DateRange(start=date(2014, 1, 1), end=date(2014, 1, 1))
 
     def fake_single_query(location: str, additional_filters: str, token=None):
+        if not additional_filters:
+            return SearchUsers(total_count=1050), True
         if "created:2015-06-01..2015-06-02" in additional_filters:
             return _fake_users(1000, "crowded"), True
         if "created:2014-01-01..2014-01-01" in additional_filters:
@@ -47,6 +49,8 @@ def test_requested_limit_returns_stable_prefix_and_reports_more() -> None:
     second_range = DateRange(start=date(2016, 1, 1), end=date(2016, 1, 1))
 
     def fake_single_query(location: str, additional_filters: str, token=None):
+        if not additional_filters:
+            return SearchUsers(total_count=8), True
         if "created:2016-01-01" in additional_filters:
             return _fake_users(4, "newer"), False
         return _fake_users(4, "older"), False
@@ -68,6 +72,8 @@ def test_unlimited_search_walks_every_partition() -> None:
     second_range = DateRange(start=date(2016, 1, 1), end=date(2016, 1, 1))
 
     def fake_single_query(location: str, additional_filters: str, token=None):
+        if not additional_filters:
+            return SearchUsers(total_count=8), True
         if "created:2016-01-01" in additional_filters:
             return _fake_users(4, "newer"), False
         return _fake_users(4, "older"), False

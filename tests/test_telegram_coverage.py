@@ -50,7 +50,7 @@ def test_entire_location_is_screened_beyond_1000_and_only_telegram_matches_saved
     def request(url, headers):
         params = parse_qs(urlparse(url).query)
         query = params["q"][0]
-        if "created:2010-01-01..2010-01-02" in query:
+        if "created:" not in query or "created:2010-01-01..2010-01-02" in query:
             begin, end = 0, total
         elif "created:2010-01-01..2010-01-01" in query:
             begin, end = 0, 750

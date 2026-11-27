@@ -1,8 +1,10 @@
-"""Ray orchestration for independent, location-based scraper workers."""
+"""Location coordinators distributing distinct candidates to Ray processes."""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from concurrent.futures import Executor, Future
+import json
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -20,6 +22,56 @@ from githubscraper.core import (
 )
 
 
+class _ValidationWorker:
+    """One serial profile validator. Shared persistence belongs to its coordinator."""
+
+    def __init__(self, log_path: str):
+        setup_logging(Path(log_path))
+
+    def run(self, function, *args):
+        return function(*args)
+
+
+class RayValidationExecutor(Executor):
+    """Adapt a fixed Ray actor pool to the coordinator's bounded future queue."""
+
+    def __init__(self, max_workers: int, thread_name_prefix: str):
+        import ray
+
+        self.ray = ray
+        self.workers = []
+        self.closed = False
+        # Network-bound actors are bounded explicitly, without reserving CPUs
+        # that could deadlock nested workers on an existing smaller cluster.
+        worker = ray.remote(num_cpus=0, max_restarts=0, max_task_retries=0)(_ValidationWorker)
+        try:
+            for gate_id in range(1, max_workers + 1):
+                log_path = LOG_DIR / "regions" / f"{thread_name_prefix}-{gate_id}.txt"
+                self.workers.append(worker.remote(str(log_path)))
+        except BaseException:
+            self.shutdown()
+            raise
+
+    def submit(self, fn, /, *args, **kwargs) -> Future:
+        if self.closed:
+            raise RuntimeError("Validation pool is closed.")
+        if kwargs:
+            raise TypeError("Validation tasks use positional arguments.")
+        # The coordinator assigns at most one in-flight candidate per gate.
+        # Actor/task retries are disabled: failed work stays pending in the
+        # durable journal and may be retried on a subsequent run.
+        gate_id = args[1]
+        reference = self.workers[gate_id - 1].run.remote(fn, *args)
+        return reference.future()
+
+    def shutdown(self, wait=True, *, cancel_futures=False):
+        if self.closed:
+            return
+        self.closed = True
+        for worker in self.workers:
+            self.ray.kill(worker, no_restart=True)
+
+
 @dataclass(frozen=True)
 class WorkerResult:
     region_id: int
@@ -29,6 +81,8 @@ class WorkerResult:
     processed: int
     completed: bool
     error: str = ""
+    search_total: int | None = None
+    resolved: int | None = None
 
 
 def merge_contact_files(paths: Iterable[Path], destination: Path) -> int:
@@ -75,8 +129,14 @@ def _run_region_worker(
             token=token,
             resume=True,
             validation_gates=validation_gates,
+            executor_factory=RayValidationExecutor,
         )
         state = get_region_state(region_id)
+        status_path = Path(output_path).parent / ".scraper-state" / f"{Path(output_path).stem}.status.json"
+        try:
+            coverage = json.loads(status_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            coverage = {}
         result = WorkerResult(
             region_id=region_id,
             region_name=region_name,
@@ -84,6 +144,8 @@ def _run_region_worker(
             added=added,
             processed=state.total_processed,
             completed=state.is_end,
+            search_total=coverage.get("github_search_total"),
+            resolved=coverage.get("resolved_profiles"),
         )
     except Exception as error:  # Ray must return other workers' results if one location fails.
         current_links = {
@@ -137,7 +199,7 @@ def run_parallel_scrape(
             log_to_driver=True,
         )
 
-    remote_worker = ray.remote(num_cpus=1, max_retries=0)(_run_region_worker)
+    remote_worker = ray.remote(num_cpus=0, max_retries=0)(_run_region_worker)
     references = []
     for region in regions:
         assert region is not None

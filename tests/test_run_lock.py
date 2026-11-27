@@ -50,6 +50,7 @@ def _prepare_region(output, monkeypatch):
     monkeypatch.setattr(core, "REGION_STATE_DIR", output.parent / "states")
     monkeypatch.setattr(core, "STATE_FILE", output.parent / "legacy.json")
     monkeypatch.setattr(ray_runner, "setup_logging", lambda *args: None)
+    monkeypatch.setattr(ray_runner, "RayValidationExecutor", ThreadPoolExecutor)
     users = [{"username": name, "github_url": f"https://github.com/{name}"}
              for name in ("checked", "pending")]
     policy = validation_policy(core.build_location_query("Dallas, TX"),
@@ -72,11 +73,8 @@ def _prepare_region(output, monkeypatch):
         return core.ValidationOutcome(index, gate, user["username"], user["github_url"],
                                       contact, "Qualified", reason="qualified")
 
-    def unexpected_search(*args, **kwargs):
-        raise AssertionError("The pending journal should be resumed before another search")
-
     monkeypatch.setattr(core, "validate_user_in_gate", validate)
-    monkeypatch.setattr(core, "search_github_users", unexpected_search)
+    monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: (users, False))
     return calls
 
 

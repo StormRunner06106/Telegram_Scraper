@@ -144,3 +144,42 @@ def test_resume_identity_survives_github_username_change(monkeypatch, tmp_path):
     monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: ([new_user], False))
     core.scrape_region(12, output, delay_seconds=0)
     assert calls == []
+
+
+def test_unlimited_resume_refreshes_search_and_retains_unfinished_candidates(monkeypatch, tmp_path):
+    output, calls, _ = setup_run(monkeypatch, tmp_path)
+    monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: (users("a", "b"), False))
+    core.scrape_region(12, output, max_results=1, delay_seconds=0)
+    calls.clear()
+    monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: (
+        core.SearchUsers(users("a", "new"), total_count=2), False,
+    ))
+    core.scrape_region(12, output, delay_seconds=0)
+    assert set(calls) == {"b", "new"}
+    status = json.loads((tmp_path / ".scraper-state/12_dallas_tx.status.json").read_text())
+    assert status["github_search_total"] == 2
+    assert status["resolved_profiles"] == 3
+    assert status["validation_complete"]
+
+
+def test_expanded_query_migrates_legacy_journal_without_rechecking_personal_accounts(monkeypatch, tmp_path):
+    import sqlite3
+    from githubscraper.progress import ValidationJournal, validation_policy
+
+    output, calls, _ = setup_run(monkeypatch, tmp_path)
+    policy = validation_policy('type:user location:"Dallas"', core.MIN_GITHUB_YEARS,
+                               core.MAX_GITHUB_YEARS, core.MIN_GITHUB_BADGES)
+    # Create the old schema too, so upgrading an existing run is exercised.
+    directory = output.parent / ".scraper-state"
+    directory.mkdir()
+    with sqlite3.connect(directory / f"{output.stem}.sqlite3") as connection:
+        connection.execute("CREATE TABLE discovery (id INTEGER PRIMARY KEY, users TEXT NOT NULL, incomplete INTEGER NOT NULL)")
+    journal = ValidationJournal(output, policy)
+    previous_users = users("rejected", "legacy_pending")
+    journal.save_candidates(previous_users, False)
+    journal.record([core.ValidationOutcome(0, 1, "rejected", previous_users[0]["github_url"],
+                                          None, "rejected", reason="achievements")], previous_users)
+    journal.close()
+    monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: (users("rejected", "new"), False))
+    assert core.scrape_region(12, output, delay_seconds=0) == 2
+    assert set(calls) == {"new", "legacy_pending"}

@@ -27,9 +27,25 @@ class ValidationJournal:
         )
         self.connection.execute(
             "CREATE TABLE IF NOT EXISTS discovery "
-            "(id INTEGER PRIMARY KEY CHECK (id = 1), users TEXT NOT NULL, incomplete INTEGER NOT NULL)"
+            "(id INTEGER PRIMARY KEY CHECK (id = 1), users TEXT NOT NULL, incomplete INTEGER NOT NULL, "
+            "total_count INTEGER)"
         )
+        columns = {row[1] for row in self.connection.execute("PRAGMA table_info(discovery)")}
+        if "total_count" not in columns:
+            self.connection.execute("ALTER TABLE discovery ADD COLUMN total_count INTEGER")
         previous = self.connection.execute("SELECT value FROM policy").fetchone()
+        # Expanding discovery to organizations does not invalidate the existing
+        # personal-account decisions. Retain unfinished work too, but the old
+        # personal-only queue cannot establish coverage of the expanded query.
+        if resume and previous and previous != (policy,):
+            old = json.loads(previous[0])
+            new = json.loads(policy)
+            if old.get("query") == "type:user " + new.get("query", ""):
+                old["query"] = new["query"]
+                if old == new:
+                    self.connection.execute("UPDATE discovery SET incomplete = 1, total_count = NULL")
+                    self.connection.execute("UPDATE policy SET value = ?", (policy,))
+                    previous = (policy,)
         if not resume or previous != (policy,):
             self.connection.execute("DELETE FROM decisions")
             self.connection.execute("DELETE FROM discovery")
@@ -41,13 +57,17 @@ class ValidationJournal:
         """Keep the validation queue internal; candidates are never CSV contacts."""
         with self.connection:
             self.connection.execute(
-                "INSERT OR REPLACE INTO discovery VALUES (1, ?, ?)",
-                (json.dumps(users), int(incomplete)),
+                "INSERT OR REPLACE INTO discovery (id, users, incomplete, total_count) VALUES (1, ?, ?, ?)",
+                (json.dumps(users), int(incomplete), getattr(users, "total_count", None)),
             )
 
     def load_candidates(self) -> tuple[list[dict[str, str]], bool] | None:
         row = self.connection.execute("SELECT users, incomplete FROM discovery WHERE id = 1").fetchone()
         return (json.loads(row[0]), bool(row[1])) if row else None
+
+    def search_total(self) -> int | None:
+        row = self.connection.execute("SELECT total_count FROM discovery WHERE id = 1").fetchone()
+        return row[0] if row else None
 
     def write_status(self, status: dict) -> None:
         path = self.path.with_suffix(".status.json")
