@@ -6,10 +6,12 @@ from dataclasses import asdict, dataclass
 from concurrent.futures import Executor, Future
 import json
 from pathlib import Path
+import sqlite3
 from typing import Any, Iterable
 
 from githubscraper.core import (
     DEFAULT_VALIDATION_GATES,
+    LOGGER,
     LOG_DIR,
     get_region_by_id,
     get_region_state,
@@ -20,6 +22,7 @@ from githubscraper.core import (
     setup_logging,
     write_contacts,
 )
+from githubscraper.progress import read_replacement_progress
 
 
 class _ValidationWorker:
@@ -83,6 +86,24 @@ class WorkerResult:
     error: str = ""
     search_total: int | None = None
     resolved: int | None = None
+    staged: int | None = None
+    pending: int | None = None
+    recovery_error: str = ""
+
+
+def _read_worker_progress(output: Path) -> tuple[dict, str]:
+    try:
+        coverage = read_replacement_progress(output)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        # A stale JSON snapshot must not override unreadable recovery data.
+        return {}, f"Could not read recovery counts: {type(error).__name__}: {error}"
+    if coverage:
+        return coverage, ""
+    status_path = output.parent / ".scraper-state" / f"{output.stem}.status.json"
+    try:
+        return json.loads(status_path.read_text(encoding="utf-8")), ""
+    except (OSError, ValueError):
+        return {}, ""
 
 
 def merge_contact_files(paths: Iterable[Path], destination: Path) -> int:
@@ -132,11 +153,7 @@ def _run_region_worker(
             executor_factory=RayValidationExecutor,
         )
         state = get_region_state(region_id)
-        status_path = Path(output_path).parent / ".scraper-state" / f"{Path(output_path).stem}.status.json"
-        try:
-            coverage = json.loads(status_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            coverage = {}
+        coverage, recovery_error = _read_worker_progress(Path(output_path))
         result = WorkerResult(
             region_id=region_id,
             region_name=region_name,
@@ -146,8 +163,19 @@ def _run_region_worker(
             completed=state.is_end,
             search_total=coverage.get("github_search_total"),
             resolved=coverage.get("resolved_profiles"),
+            staged=coverage.get("staged_contacts"),
+            pending=coverage.get("pending_profiles"),
+            recovery_error=recovery_error,
         )
     except Exception as error:  # Ray must return other workers' results if one location fails.
+        LOGGER.exception("Region failed; inspecting preserved recovery journal region_id=%s", region_id)
+        coverage, recovery_error = _read_worker_progress(Path(output_path))
+        try:
+            processed = get_region_state(region_id).total_processed
+        except (OSError, ValueError):
+            # The checkpoint itself may be the failed file. Report durable
+            # account decisions instead of failing again while reporting it.
+            processed = coverage.get("resolved_profiles", 0)
         current_links = {
             contact.link.casefold() for contact in load_contact_family(Path(output_path))
         }
@@ -156,9 +184,14 @@ def _run_region_worker(
             region_name=region_name,
             output_path=output_path,
             added=len(current_links - starting_links),
-            processed=get_region_state(region_id).total_processed,
+            processed=processed,
             completed=False,
             error=f"{type(error).__name__}: {error}",
+            search_total=coverage.get("github_search_total"),
+            resolved=coverage.get("resolved_profiles"),
+            staged=coverage.get("staged_contacts"),
+            pending=coverage.get("pending_profiles"),
+            recovery_error=recovery_error,
         )
     return asdict(result)
 

@@ -36,6 +36,14 @@ complete. An interrupted or incomplete scan leaves the current CSV available;
 rerun the same command to continue the staged work. After a completed replacement,
 the next run starts a fresh check.
 
+If Windows denies a progress JSON update (for example, `WinError 5` while
+replacing `region_20.json`), the writer retries with a delay capped at 30 seconds.
+Completed decisions and qualified contacts are already saved in SQLite before
+the checkpoint advances. `Ctrl+C` stops the wait; rerunning the same location
+resumes that journal. Failure summaries read the journal directly and distinguish
+preserved contacts awaiting replacement from rows already published to CSV.
+Keep `new_output/.scraper-state/` to retain unfinished work.
+
 Replacement mode reuses all existing filenames, clears stale rows, and creates
 no additional CSVs for an existing location. If results grow, the last existing
 file can exceed 500 rows. If a file is locked, the writer waits for that file

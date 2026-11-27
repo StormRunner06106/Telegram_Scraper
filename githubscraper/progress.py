@@ -8,6 +8,8 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
+from githubscraper.state_storage import write_json_atomic
+
 
 def candidate_key(user: dict[str, str]) -> str:
     # GitHub IDs survive username changes. Fixtures/legacy candidates may lack ID.
@@ -80,12 +82,9 @@ class ValidationJournal:
         row = self.connection.execute("SELECT total_count FROM discovery WHERE id = 1").fetchone()
         return row[0] if row else None
 
-    def write_status(self, status: dict) -> None:
-        path = self.status_path
-        temporary = path.with_suffix(f".{os.getpid()}.tmp")
+    def write_status(self, status: dict, *, retry_on_permission: bool = True) -> None:
         payload = dict(status, updated_at=datetime.now(timezone.utc).isoformat(), pid=os.getpid())
-        temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        temporary.replace(path)
+        write_json_atomic(self.status_path, payload, retry_on_permission=retry_on_permission)
 
     def replacement_contacts(self) -> list[dict]:
         return [json.loads(row[0]) for row in self.connection.execute(
@@ -140,6 +139,41 @@ class ValidationJournal:
 
     def close(self) -> None:
         self.connection.close()
+
+
+def read_replacement_progress(output: Path) -> dict:
+    """Inspect durable recovery counts without resetting or modifying the journal."""
+    path = output.parent / ".scraper-state" / f"{output.stem}.replacement.sqlite3"
+    if not path.exists():
+        return {}
+    connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    try:
+        # Use one consistent snapshot while another process may still be saving.
+        connection.execute("BEGIN")
+        staged_links = {row[0] for row in connection.execute("SELECT link FROM replacement_contacts")}
+        published = connection.execute("SELECT published FROM replacement_state").fetchone() == (1,)
+        row = connection.execute("SELECT users, incomplete, total_count FROM discovery WHERE id = 1").fetchone()
+        coverage = {
+            "staged_contacts": 0 if published else len(staged_links), "replacement_published": published,
+        }
+        if row is None:
+            return coverage
+        completed = {
+            identity for identity, link in connection.execute("SELECT identity, contact_link FROM decisions")
+            if not link or link in staged_links
+        }
+        users = json.loads(row[0])
+        keys = {candidate_key(user) for user in users}
+        resolved = {candidate_key(user) for user in users
+                    if candidate_key(user) in completed or user["github_url"].casefold() in staged_links}
+        return {
+            **coverage,
+            "discovered_profiles": len(keys), "resolved_profiles": len(resolved),
+            "pending_profiles": len(keys - resolved), "github_search_total": row[2],
+            "search_complete": not bool(row[1]),
+        }
+    finally:
+        connection.close()
 
 
 def validation_policy(location_query: str, min_years: int, max_years: int, min_badges: int) -> str:

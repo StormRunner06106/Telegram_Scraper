@@ -163,11 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     for result in results:
         if result.error:
             failed = True
-            print(
-                f"{result.region_name}: FAILED - {result.error}; "
-                f"saved location checkpoint: {result.processed} users; "
-                f"{result.added} new contacts present since worker startup"
-            )
+            print(f"{result.region_name}: FAILED - {result.error}")
         else:
             status = "complete" if result.completed else "progress saved"
             resolved = result.resolved if result.resolved is not None else result.processed
@@ -176,9 +172,24 @@ def main(argv: list[str] | None = None) -> int:
                 f"{result.region_name}: {result.added} contacts validated for replacement, "
                 f"{resolved} accounts resolved; GitHub search total: {total} ({status})"
             )
-            if not result.completed:
-                print("Existing CSV data retained. Rerun to continue the staged scan.")
-    print(f"{saved_count} unique contacts saved in separate location CSVs under {OUTPUT_DIR}")
+        if result.recovery_error:
+            print(result.recovery_error)
+        if not result.completed:
+            if result.staged is not None:
+                resolved = result.resolved if result.resolved is not None else "unknown"
+                pending = result.pending if result.pending is not None else "unknown"
+                total = result.search_total if result.search_total is not None else "unknown"
+                print(
+                    f"Recovery journal: {result.staged} qualified contacts preserved for replacement; "
+                    f"{resolved} accounts resolved; {pending} pending; GitHub search total: {total}."
+                )
+            else:
+                print("Recovery counts unavailable; existing recovery files have been retained.")
+            print("Rerun gscraper and select this location to resume saved work.")
+    print(f"{saved_count} unique contacts currently in location CSVs under {OUTPUT_DIR}")
+    if any(not result.completed for result in results):
+        print("Unpublished contacts are counted in the recovery journals above; "
+              "CSV replacement waits for a complete scan.")
     return 1 if failed else 0
 
 

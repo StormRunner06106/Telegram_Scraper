@@ -29,6 +29,7 @@ from urllib.request import Request, urlopen
 
 from githubscraper.csv_storage import csv_lock, read_csv, read_flag, write_csv
 from githubscraper.progress import ValidationJournal, candidate_key, validation_policy
+from githubscraper.state_storage import write_json_atomic
 
 
 DEFAULT_COUNTRY = "United States"
@@ -234,16 +235,18 @@ def save_state(states: list[dict[str, Any]]) -> None:
     for state in states:
         region_id = int(state["region_id"])
         state_path = Path(REGION_STATE_DIR) / f"region_{region_id}.json"
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = state_path.with_suffix(f".{os.getpid()}.tmp")
-        with temporary_path.open("w", encoding="utf-8") as file:
-            json.dump(state, file, indent=2)
-        temporary_path.replace(state_path)
+        write_json_atomic(state_path, state)
 
 
 def get_region_state(region_id: int) -> RegionState:
     """Get state for a specific region."""
-    states = load_state()
+    state_path = Path(REGION_STATE_DIR) / f"region_{region_id}.json"
+    if state_path.exists():
+        states = [json.loads(state_path.read_text(encoding="utf-8"))]
+    elif Path(STATE_FILE).exists():
+        states = json.loads(Path(STATE_FILE).read_text(encoding="utf-8"))
+    else:
+        states = []
     for state in states:
         if state.get("region_id") == region_id:
             return RegionState(
@@ -1792,12 +1795,17 @@ def _scrape_region(
             github_users, has_more = search_github_users(
                 normalized_location, max_results=search_target, token=token,
             )
-        except GitHubRateLimitError as error:
-            journal.write_status({"region_id": region_id, "stage": "interrupted", "validation_complete": False})
-            print(error, file=sys.stderr)
-            return 0
-        except BaseException:
-            journal.write_status({"region_id": region_id, "stage": "interrupted", "validation_complete": False})
+        except BaseException as error:
+            try:
+                journal.write_status(
+                    {"region_id": region_id, "stage": "interrupted", "validation_complete": False},
+                    retry_on_permission=False,
+                )
+            except OSError:
+                LOGGER.warning("Could not update discovery failure status; recovery journal is preserved.")
+            if isinstance(error, GitHubRateLimitError):
+                print(error, file=sys.stderr)
+                return 0
             raise
         # Unlimited runs always refresh discovery. Keep unfinished candidates
         # from an interrupted run even if the live search index has changed.
@@ -1847,7 +1855,7 @@ def _scrape_region(
     }
     last_reported_checks = 0
 
-    def report_coverage(stage: str, force: bool = False) -> None:
+    def report_coverage(stage: str, force: bool = False, *, retry_on_permission: bool = True) -> None:
         nonlocal last_reported_checks
         checked = sum(rejection_counts.values())
         if not force and checked - last_reported_checks < 100:
@@ -1868,7 +1876,7 @@ def _scrape_region(
             "contacts_staged": staging,
             "staged_contacts": len(contact_store.link_keys) if staging else 0,
             "validation_complete": stage == "complete",
-        })
+        }, retry_on_permission=retry_on_permission)
         print(f"Coverage: GitHub total={search_total if search_total is not None else 'unknown'}; "
               f"{resolved}/{len(candidate_keys)} profiles resolved; "
               f"{len(pending_keys)} pending; {saved_count} saved contacts."
@@ -2028,9 +2036,19 @@ def _scrape_region(
     except KeyboardInterrupt:
         for future in pending:
             future.cancel()
-        print("\nInterrupted by user. Saving progress...")
-        update_region_state(region_id, current_index, False, total_processed)
-        report_coverage("interrupted", force=True)
+        print("\nInterrupted by user. Completed decisions and staged contacts remain in the recovery journal.")
+        try:
+            report_coverage("interrupted", force=True, retry_on_permission=False)
+        except OSError:
+            LOGGER.warning("Could not update interruption status; recovery journal is preserved.")
+        raise
+    except Exception:
+        for future in pending:
+            future.cancel()
+        try:
+            report_coverage("interrupted", force=True, retry_on_permission=False)
+        except OSError:
+            LOGGER.warning("Could not update failure status; recovery journal is preserved.")
         raise
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
@@ -2050,8 +2068,10 @@ def _scrape_region(
         try:
             contact_store.publish()
         except BaseException:
-            update_region_state(region_id, current_index, False, total_processed)
-            report_coverage("interrupted", force=True)
+            try:
+                report_coverage("interrupted", force=True, retry_on_permission=False)
+            except OSError:
+                LOGGER.warning("Could not update publication failure status; recovery journal is preserved.")
             raise
     update_region_state(region_id, current_index, is_complete, total_processed)
     report_coverage("complete" if is_complete else "incomplete", force=True)
