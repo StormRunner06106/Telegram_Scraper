@@ -836,6 +836,23 @@ def get_github_profile(username: str, token: str | None = None) -> dict[str, Any
     return profile
 
 
+def get_candidate_github_profile(user: dict[str, str], token: str | None = None) -> dict[str, Any]:
+    """Resolve stale search logins by account ID before declaring them unavailable."""
+    account_id = user.get("id")
+    try:
+        profile = get_github_profile(user["username"], token=token)
+    except HTTPError as error:
+        if error.code != 404 or not account_id:
+            raise
+    else:
+        if not account_id or str(profile.get("id", account_id)) == str(account_id):
+            return profile
+        # A former username can now belong to a different account.
+    return request_json(
+        f"https://api.github.com/user/{account_id}", headers=github_headers(token),
+    )
+
+
 def normalize_name(name: str) -> str:
     """Normalize name for comparison by removing extra spaces and converting to lowercase."""
     if not name:
@@ -1401,10 +1418,16 @@ def validate_user_in_gate(
                                  f"Skipped non-personal account: {username}", reason="account_type")
 
     try:
-        profile = get_github_profile(username, token=token)
+        profile = get_candidate_github_profile(user, token=token)
     except GitHubRateLimitError:
         raise
     except (HTTPError, URLError, TimeoutError) as error:
+        if isinstance(error, HTTPError) and error.code == 404:
+            LOGGER.info("Public GitHub profile unavailable %s", context)
+            return ValidationOutcome(
+                index, gate_id, username, github_url, None,
+                f"Skipped unavailable public GitHub profile: {username}", reason="profile_unavailable",
+            )
         LOGGER.exception("GitHub profile fetch failed %s", context)
         return ValidationOutcome(
             index=index,
@@ -1416,6 +1439,14 @@ def validate_user_in_gate(
             error_message=f"Could not fetch GitHub profile for {username}: {error}",
             reason="request_error",
         )
+
+    # Use the current login for achievements, Telegram matching, and CSV links.
+    if profile.get("login"):
+        username = str(profile["login"])
+        github_url = GITHUB_PROFILE_URL_TEMPLATE.format(username=username)
+    if profile.get("type", "User") != "User":
+        return ValidationOutcome(index, gate_id, username, github_url, None,
+                                 f"Skipped non-personal account: {username}", reason="account_type")
 
     created_at = str(profile.get("created_at") or "")
     if not created_at:
@@ -1781,7 +1812,7 @@ def _scrape_region(
         candidate_key(user) not in completed_keys and user["github_url"].casefold() not in assigned_links
         for user in cached[0]
     )
-    if pending_cached and max_results is not None:
+    if cached and ((replace_output and not cached[1]) or (pending_cached and max_results is not None)):
         github_users, has_more = cached
         print(f"Continuing the saved validation queue of {len(github_users)} profiles.")
     else:
@@ -1807,8 +1838,9 @@ def _scrape_region(
                 print(error, file=sys.stderr)
                 return 0
             raise
-        # Unlimited runs always refresh discovery. Keep unfinished candidates
-        # from an interrupted run even if the live search index has changed.
+        # Incomplete unlimited discovery is refreshed. Keep unfinished candidates
+        # even if the live search index has changed. A complete replacement queue
+        # resumes directly so a handful of request errors cannot restart discovery.
         if cached:
             refreshed = {candidate_key(user): user for user in github_users}
             for user in cached[0]:
@@ -1950,16 +1982,15 @@ def _scrape_region(
             while (
                 free_gate_ids
                 and next_dispatch_index < len(github_users)
-                and (max_results is None or checks_assigned < max_results)
             ):
                 candidate_index = next_dispatch_index
                 user = github_users[candidate_index]
-                next_dispatch_index += 1
                 username = user["username"]
                 github_url = user["github_url"]
                 link_key = github_url.casefold()
 
                 if link_key in assigned_links or candidate_key(user) in assigned_keys:
+                    next_dispatch_index += 1
                     completed_outcomes[candidate_index] = ValidationOutcome(
                         index=candidate_index,
                         gate_id=None,
@@ -1971,6 +2002,12 @@ def _scrape_region(
                     )
                     continue
 
+                # A cap limits new checks, not walking past completed identities.
+                # Otherwise a retry of the final pending account can leave a
+                # fully resolved queue unpublished just because it has a saved tail.
+                if max_results is not None and checks_assigned >= max_results:
+                    break
+                next_dispatch_index += 1
                 assigned_links.add(link_key)
                 assigned_keys.add(candidate_key(user))
                 gate_id = free_gate_ids.pop(0)

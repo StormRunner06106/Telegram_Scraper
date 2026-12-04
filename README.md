@@ -126,9 +126,11 @@ The delay is applied independently by each gate after its Telegram check, so
 one region can have up to ten validation requests in flight. With multiple
 selected regions, total validation concurrency is `region count × 10`.
 
-Progress is resumable. Each unlimited run refreshes discovery, retains unfinished
-accounts from the saved queue, and skips identities already validated for that
-unfinished replacement scan and filter policy. Explicitly capped test runs reuse
+Progress is resumable. An unfinished replacement with complete discovery resumes
+its saved queue directly, checking only unresolved identities instead of searching
+the entire location again. Incomplete unlimited discovery is refreshed, retaining
+unfinished accounts from the saved queue and skipping identities already validated
+for that replacement scan and filter policy. Explicitly capped test runs reuse
 a pending queue. Earlier incremental validation history does not skip candidates
 in a fresh replacement scan. `--no-resume` discards unfinished staging progress
 and starts revalidation from the beginning. Existing CSVs remain available until
@@ -238,6 +240,13 @@ subdivision instead of silently reporting completion. Discovery checks its uniqu
 account count against the unpartitioned query's total before and after enumeration.
 A shortfall triggers one additional discovery pass; unresolved shortfalls,
 partitions, and request failures prevent a region from being marked complete.
+Profile lookups returning 404 are checked by the candidate's durable GitHub ID
+when available, using GitHub's [user-by-ID endpoint](https://docs.github.com/en/rest/users/users#get-a-user-using-their-id).
+Renamed accounts continue through validation with their current username. Accounts
+still returning 404 are recorded as unavailable public profiles for this scan,
+so stale search entries cannot block CSV publication indefinitely. Authentication,
+server, and network failures remain retryable; a fresh scan rechecks unavailable
+accounts too.
 Coverage reports distinguish GitHub's search total, discovered accounts, resolved
 accounts (saved or filtered), pending accounts, and saved contacts. These counts
 are also written to the internal coverage status JSON. GitHub's search index can

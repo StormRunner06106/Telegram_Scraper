@@ -146,9 +146,9 @@ def test_resume_identity_survives_github_username_change(monkeypatch, tmp_path):
     assert calls == []
 
 
-def test_unlimited_resume_refreshes_search_and_retains_unfinished_candidates(monkeypatch, tmp_path):
+def test_unlimited_resume_refreshes_incomplete_search_and_retains_unfinished_candidates(monkeypatch, tmp_path):
     output, calls, _ = setup_run(monkeypatch, tmp_path)
-    monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: (users("a", "b"), False))
+    monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: (users("a", "b"), True))
     core.scrape_region(12, output, max_results=1, delay_seconds=0)
     calls.clear()
     monkeypatch.setattr(core, "search_github_users", lambda *a, **kw: (
